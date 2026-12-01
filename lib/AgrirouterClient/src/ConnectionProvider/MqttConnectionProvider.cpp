@@ -37,52 +37,24 @@ void MqttConnectionProvider::init()
     m_mqttClient->setMqttCallback(requestMqttCallback);
     m_mqttClient->setMqttErrorCallback(requestMqttErrorCallback);
 
-    int initReturnValue = EXIT_FAILURE;
-    const int timeRetry = 1; // time in s to run loop and after it can be stop the app
-    int retryReconnectCounter = 30 * timeRetry; // time in s to retry the mqtt init process
-    int counter = 0;
+    // subscribe to commands only when topic is valid (onboarding is done), the client subscribes after every connect
+    m_mqttClient->setSubscription(conn.commandsUrl, 2);
 
-    while (initReturnValue == EXIT_FAILURE)
+    // Try the setup only once. If it succeeds, mosquitto reconnects by itself (also if the first connect fails).
+    // If it fails, there is no automatic retry, the application has to call renewConnection().
+    if (m_mqttClient->init() != EXIT_SUCCESS)
     {
-        if ((counter % retryReconnectCounter) == 0) // Call init() every 30s until it does not fail
-        {
-            initReturnValue = m_mqttClient->init();
-            if(initReturnValue == EXIT_FAILURE)
-            {
-                this->m_settings->callOnLog(MG_LFL_ERR, "MqttConnectionClient: Init failed retry in " + std::to_string(retryReconnectCounter) + "s");
-            }
-            else if (initReturnValue == EXIT_SUCCESS)
-            {
-                break;
-            }
-        }
-
-        if (counter < INT32_MAX)
-        {
-            counter++;
-        }
-        else
-        {
-            counter = 0;
-        }
-
-        timeval timeout;
-        timeout.tv_sec = timeRetry;
-        timeout.tv_usec = 0;
-
-        int ret = select(0, nullptr, nullptr, nullptr, &timeout);
-
-        if (ret == -1 && errno == EINTR) {
-            // stop on exit application
-            break;
-        }
+        std::string errorMessage = "MqttConnectionProvider: MQTT client setup failed, call renewConnection() to retry";
+        m_settings->callOnLog(MG_LFL_ERR, errorMessage);
+        std::string errorJSON = "{\"error\":{\"code\":\""+ std::to_string(MG_ERROR_MQTT_CONNECT_FAILED) + "\",\"message\":\"" + errorMessage + "\",\"target\":\"agrirouter-api-cpp\",\"details\":[]}}";
+        m_settings->callOnError(0, MG_ERROR_MQTT_CONNECT_FAILED, errorMessage, MessageParameters(), errorJSON);
+        return;
     }
+}
 
-    // subscribe to commands only subscribe when topic is valid (onboarding is done)
-    if(conn.commandsUrl.length() > 0)
-    {
-        m_mqttClient->subscribe(conn.commandsUrl, 2);
-    }
+bool MqttConnectionProvider::isConnected()
+{
+    return (m_mqttClient != nullptr) && m_mqttClient->isConnected();
 }
 
 void MqttConnectionProvider::renewConnection()
@@ -98,32 +70,39 @@ void MqttConnectionProvider::requestMqttErrorCallback(int errorCode, std::string
     {
         errorCode = MG_ERROR_MISSING_ENDPOINT;
     }
-    self->m_settings->callOnError(0, errorCode, message, self->m_messageParameters, content);
+    self->m_settings->callOnError(0, errorCode, message, self->getMessageParameters(), content);
 }
 
 void MqttConnectionProvider::requestMqttCallback(char *topic, void *payload, int payloadlen, void *member)
 {
     MqttConnectionProvider *self = static_cast<MqttConnectionProvider *>(member);
-    char* msg = (char*) payload;
+    std::string message;
 
-    if(msg)
+    if(payload != nullptr)
     {
+        message = std::string(static_cast<char *>(payload), payloadlen);
         // If msg starts with '{', it is not an array as it comes from curl, so add the square brackets
-        if (strncmp(msg, "{", 1) == 0)
+        if (strncmp(message.c_str(), "{", 1) == 0)
         {
-            std::string message = std::string(msg, payloadlen);
             message = "[" + message + "]";
             payloadlen = message.length();
-            msg = strdup(message.c_str());
         }
     }
     else
     {
-        std::string emptyMessage = "[]";
-        msg = strdup(emptyMessage.c_str());
+        message = "[]";
     }
 
-    (self->m_callback)(msg, payloadlen, 1, &self->m_messageParameters);
+    if ((self->m_receiveCallback == nullptr) || (self->m_receiver == nullptr))
+    {
+        self->m_settings->callOnLog(MG_LFL_ERR, "MqttConnectionProvider: No receiver set, dropped message on topic " + std::string(topic));
+        return;
+    }
+
+    // The receiver is always the member, the parameters of the last sent message only provide the context
+    MessageParameters messageParameters = self->getMessageParameters();
+    messageParameters.member = self->m_receiver;
+    (self->m_receiveCallback)(&message[0], message.size(), 1, &messageParameters);
 }
 
 void MqttConnectionProvider::sendMessage(MessageParameters messageParameters)
@@ -135,16 +114,52 @@ void MqttConnectionProvider::sendMessageWithChunkedResponse(MessageParameters me
 {
     m_settings->callOnLog(MG_LFL_NTC, "Send message mqtt with application id: '" + messageParameters.applicationMessageId + "'");
 
+    // Set before publishing, a fast response from the mosquitto thread would otherwise use the previous parameters
+    {
+        std::lock_guard<std::mutex> lock(m_messageParametersMutex);
+        m_messageParameters = messageParameters;
+    }
+
     if(m_url.find("http") != std::string::npos)
     {
         std::string errorJSON = "{\"error\":{\"code\":\""+ std::to_string(MG_ERROR_NOT_VALID_TOPIC) + "\",\"message\":\"" + m_url + "\",\"target\":\"agrirouter-api-cpp\",\"details\":[]}}";
         m_settings->callOnError(0, MG_ERROR_NOT_VALID_TOPIC, "Not a valid MQTT topic. New Onboarding needed", messageParameters, errorJSON);
     }
+    else if(m_mqttClient == nullptr)
+    {
+        std::string errorMessage = "MqttConnectionProvider: Not initialized, message not sent";
+        m_settings->callOnLog(MG_LFL_ERR, errorMessage);
+        std::string errorJSON = "{\"error\":{\"code\":\""+ std::to_string(MG_ERROR_MQTT_PUBLISH_FAILED) + "\",\"message\":\"" + errorMessage + "\",\"target\":\"agrirouter-api-cpp\",\"details\":[]}}";
+        m_settings->callOnError(0, MG_ERROR_MQTT_PUBLISH_FAILED, errorMessage, messageParameters, errorJSON);
+    }
     else
     {
-        m_mqttClient->publish(m_url, m_body, 2); // Qos 2
+        int result = m_mqttClient->publish(m_url, m_body, 2); // Qos 2
+        if(result == MOSQ_ERR_NO_CONN)
+        {
+            // QoS 2 messages are queued by mosquitto and sent after the reconnect, unless the connection is renewed
+            m_settings->callOnLog(MG_LFL_WRN, "MqttConnectionProvider: Not connected, message queued until reconnect");
+        }
+        else if(result != MOSQ_ERR_SUCCESS)
+        {
+            std::string errorMessage = "MqttConnectionProvider: Publish failed " + std::to_string(result) + ": " + mosquitto_strerror(result);
+            m_settings->callOnLog(MG_LFL_ERR, errorMessage);
+            std::string errorJSON = "{\"error\":{\"code\":\""+ std::to_string(MG_ERROR_MQTT_PUBLISH_FAILED) + "\",\"message\":\"" + errorMessage + "\",\"target\":\"agrirouter-api-cpp\",\"details\":[]}}";
+            m_settings->callOnError(0, MG_ERROR_MQTT_PUBLISH_FAILED, errorMessage, messageParameters, errorJSON);
+        }
     }
-    m_messageParameters = messageParameters;
+}
+
+void MqttConnectionProvider::setReceiver(Callback callback, void *receiver)
+{
+    m_receiveCallback = callback;
+    m_receiver = receiver;
+}
+
+MessageParameters MqttConnectionProvider::getMessageParameters()
+{
+    std::lock_guard<std::mutex> lock(m_messageParametersMutex);
+    return m_messageParameters;
 }
 
 void MqttConnectionProvider::onboard(MessageParameters messageParameters)
@@ -154,7 +169,7 @@ void MqttConnectionProvider::onboard(MessageParameters messageParameters)
 
 void MqttConnectionProvider::getMessages(void)
 {
-    MessageParameters messageParameters;
-    messageParameters.applicationMessageId = createUuid();
-    this->sendMessageWithChunkedResponse(messageParameters);
+    // With MQTT the agrirouter pushes the outbox to the subscribed commands topic, there is nothing to fetch.
+    // Publishing on the commands topic would only send an empty message to this endpoint itself.
+    m_settings->callOnLog(MG_LFL_NTC, "MqttConnectionProvider: Messages are pushed on the commands topic, nothing to request");
 }

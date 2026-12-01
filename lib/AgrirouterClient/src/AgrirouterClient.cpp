@@ -53,7 +53,10 @@ void AgrirouterClient::init(Settings *settings)
     }
     else if (settings->getConnectionType() == Settings::MQTT)
     {
-        m_connectionProvider = new MqttConnectionProvider(settings);
+        MqttConnectionProvider *mqttConnectionProvider = new MqttConnectionProvider(settings);
+        // Before connecting, messages can arrive right after the connect
+        mqttConnectionProvider->setReceiver(messageCallback, this);
+        m_connectionProvider = mqttConnectionProvider;
         m_connectionProvider->renewConnection();
     }
 }
@@ -115,6 +118,11 @@ void AgrirouterClient::renewConnection()
     {
         m_connectionProvider->renewConnection();
     }
+}
+
+bool AgrirouterClient::isConnected()
+{
+    return (m_connectionProvider != nullptr) && m_connectionProvider->isConnected();
 }
 
 void AgrirouterClient::sendCapabilities(std::string *messageId, CapabilitySpecification *capabilities)
@@ -197,6 +205,13 @@ void AgrirouterClient::sendTaskdataZip(Addressing& addressing, std::string *mess
     sendMessage(&message, MG_EV_NON_TELEMETRY, messageId);
 }
 
+void AgrirouterClient::sendRawMessage(Addressing& addressing, std::string *messageId, const std::string& technicalMessageType, const std::string& typeUrl,
+        const std::string& teamsetId, const std::string& payload, const std::string& fileName) // fileName default ""
+{
+    AgrirouterMessage message = m_messageProvider->getRawMessage(messageId, addressing, getNextSeqNo(), technicalMessageType, typeUrl, teamsetId, payload, fileName);
+    sendMessage(&message, MG_EV_NON_TELEMETRY, messageId);
+}
+
 AgrirouterMessage AgrirouterClient::createChunkMessage(std::string *messageId, Addressing& addressing, uint16_t numberOfChunk,
         uint16_t numberOfChunks, const std::string& teamSetContextId, const std::string& chunkContextId, const std::string& data,
         uint32_t size, const std::string& technicalMessageType, const std::string& fileName) // fileName default ""
@@ -207,18 +222,7 @@ AgrirouterMessage AgrirouterClient::createChunkMessage(std::string *messageId, A
 
 void AgrirouterClient::requestMessages()
 {
-    // Create headers
-    std::vector<std::string> headers;
-    headers.push_back("Content-type: application/json");
-    headers.push_back("Accept: application/json");
-
-    m_connectionProvider->setBody("");
-    m_connectionProvider->setUrl(m_settings->getConnectionParameters().commandsUrl);
-    m_connectionProvider->setHeaders(headers);
-    m_connectionProvider->setCallback(requestMessagesCallback);
-    m_connectionProvider->setMember(this);
-
-    m_connectionProvider->getMessages();
+    this->getMessages(this, requestMessagesCallback);
 }
 
 size_t AgrirouterClient::requestMessagesCallback(char *content, size_t size, size_t nmemb, void *member)
@@ -229,33 +233,18 @@ size_t AgrirouterClient::requestMessagesCallback(char *content, size_t size, siz
     std::string message(content, realsize);
 
     std::list<Response> responseList;
-    getResponsesFromMessage(&responseList, &message);
+    if (getResponsesFromMessage(&responseList, &message) != EXIT_SUCCESS)
+    {
+        self->m_settings->callOnLog(MG_LFL_ERR, "AgrirouterClient: Skipped unexpected response content: " + message);
+    }
 
     for (std::list<Response>::iterator it = responseList.begin(); it != responseList.end(); ++it)
     {
         Response response = (Response) *it;
 
-        // Confirm messages after retrieving MessageQueryResponse
-        if (response.payloadWrapper.details().type_url() == "types.agrirouter.com/agrirouter.feed.response.MessageQueryResponse")
-        {
-            MessageConfirm messageConfirm = MessageConfirm();
-
-            MessageQueryResponse qr = MessageQueryResponse();
-            qr.ParseFromString(response.payloadWrapper.details().value());
-
-            for (int num = 0; num < qr.messages_size(); num++)
-            {
-                messageConfirm.add_message_ids(qr.messages(num).header().message_id());
-            }
-
-            if (messageConfirm.message_ids().size() > 0)
-            {
-                std::string messageId;
-                self->sendMessagesConfirm(&messageId, &messageConfirm);
-            }
-        }
-
         // Forward recieved message to application
+        // Feed messages are not confirmed automatically, the application has to confirm them
+        // with sendMessagesConfirm() after it has processed or stored them
         MessageParameters messageParameters;
         messageParameters.event = MG_EV_GET_MESSAGES;
         self->m_settings->callOnMessage(&response, messageParameters);
@@ -279,7 +268,10 @@ void AgrirouterClient::callbackHandler(char *content, size_t size, MessageParame
     {
         std::string message(content, size);
         std::list<Response> responseList;
-        getResponsesFromMessage(&responseList, &message);
+        if (getResponsesFromMessage(&responseList, &message) != EXIT_SUCCESS)
+        {
+            m_settings->callOnLog(MG_LFL_ERR, "AgrirouterClient: Skipped unexpected response content: " + message);
+        }
 
         for (std::list<Response>::iterator it = responseList.begin(); it != responseList.end(); ++it)
         {
@@ -296,6 +288,11 @@ size_t AgrirouterClient::messageCallback(char *content, size_t size, size_t nmem
     size_t realsize = size * nmemb;
 
     AgrirouterClient *self = static_cast<AgrirouterClient *>(messageParameters->member);
+    if (self == nullptr)
+    {
+        return realsize;
+    }
+
     self->callbackHandler(content, realsize, *messageParameters);
     return realsize;
 }
@@ -341,6 +338,13 @@ void AgrirouterClient::getMessages(AgrirouterClient *self, ConnectionProvider::C
     std::vector<std::string> headers;
     headers.push_back("Content-type: application/json");
     headers.push_back("Accept: application/json");
+
+    // MQTT passes its MessageParameters as member to the callback (responses arrive asynchronously),
+    // so use the callback that expects them. The provider sets this client as their member.
+    if (m_settings->getConnectionType() == Settings::MQTT)
+    {
+        callback = messageCallback;
+    }
 
     self->m_connectionProvider->setBody("");
     self->m_connectionProvider->setUrl(m_settings->getConnectionParameters().commandsUrl);

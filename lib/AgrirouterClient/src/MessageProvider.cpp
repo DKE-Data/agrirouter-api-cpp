@@ -32,6 +32,8 @@ AgrirouterMessage MessageProvider::getAgrirouterMessage(std::string *messageId, 
     if (messageId->empty())
     {
         applicationMessageId = createUuid();
+        // Return the generated id to the caller
+        *messageId = applicationMessageId;
     }
     else
     {
@@ -49,12 +51,14 @@ AgrirouterMessage MessageProvider::getAgrirouterMessage(std::string *messageId, 
 }
 
 AgrirouterMessage MessageProvider::getAgrirouterMessage(std::string *messageId, int32_t seqNo, Addressing& addressing,
-        std::string technicalMessageType, std::string typeUrl, const std::string& teamSetContextId, char *message, int size, const std::string& fileName)
+        std::string technicalMessageType, std::string typeUrl, const std::string& teamSetContextId, const char *message, int size, const std::string& fileName)
 {
     std::string applicationMessageId;
     if (messageId->empty())
     {
         applicationMessageId = createUuid();
+        // Return the generated id to the caller
+        *messageId = applicationMessageId;
     }
     else
     {
@@ -163,6 +167,8 @@ AgrirouterMessage MessageProvider::getMessage(std::string *messageId, Addressing
     if (messageId->empty())
     {
         applicationMessageId = createUuid();
+        // Return the generated id to the caller
+        *messageId = applicationMessageId;
     }
     else
     {
@@ -172,8 +178,16 @@ AgrirouterMessage MessageProvider::getMessage(std::string *messageId, Addressing
     Request request;
     request.envelope = createRequestHeader(applicationMessageId, seqNo, technicalMessageType, addressing, teamSetContextId, fileName);
     google::protobuf::Any *payload = request.payloadWrapper.mutable_details();
-    payload->mutable_value()->assign(std::string(unchunkedData));
+    payload->mutable_value()->assign(unchunkedData, static_cast<size_t>(size));
     return AgrirouterMessage(request);
+}
+
+AgrirouterMessage MessageProvider::getRawMessage(std::string *messageId, Addressing& addressing, int32_t seqNo,
+        const std::string& technicalMessageType, const std::string& typeUrl, const std::string& teamSetContextId,
+        const std::string& payload, const std::string& fileName)
+{
+    return getAgrirouterMessage(messageId, seqNo, addressing, technicalMessageType, typeUrl, teamSetContextId,
+                                    payload.data(), static_cast<int>(payload.size()), fileName);
 }
 
 AgrirouterMessage MessageProvider::getChunkedMessage(std::string *messageId, Addressing& addressing, int32_t seqNo,
@@ -186,6 +200,8 @@ AgrirouterMessage MessageProvider::getChunkedMessage(std::string *messageId, Add
     if (messageId->empty())
     {
         applicationMessageId = createUuid();
+        // Return the generated id to the caller
+        *messageId = applicationMessageId;
     }
     else
     {
